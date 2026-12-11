@@ -222,6 +222,10 @@
   <script>
     const JSON_URL = "data/products.json";
     const API_BASE = "https://p1-sms-api-cdn.shop.samsung.com/hk/servicesv2/getSimpleProductsInfo";
+    // Z- SKUs (service/free-gift style codes) are not indexed by getSimpleProductsInfo;
+    // the OCC product detail endpoint is the only place that reports their stock.
+    // NOTE: SKU must stay raw in the path — URL-encoding the '/' (e.g. Z-WMN-B16FB/RU) returns 404.
+    const Z_PRODUCT_API = "https://shop.samsung.com/tokocommercewebservices/v2/hk/products";
     const SKU_REF_URL = "https://sehk-magic.pages.dev/public/data/sku-ref.csv";
     const MAX_SKUS_PER_CALL = 4;
 
@@ -270,7 +274,7 @@
 
     async function loadSkuRef() {
       try {
-        const resp = await fetch(SKU_REF_URL, { cache: "no-cache" });
+        const resp = await fetch(`${SKU_REF_URL}?t=${Date.now()}`, { cache: "no-cache" });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const rows = parseCsv(await resp.text());
 
@@ -483,13 +487,40 @@
       document.getElementById("sku-count").textContent = `${count} SKUs`;
     }
 
+    // Fetch stock for a single Z- SKU via the OCC product detail endpoint.
+    async function fetchZProductStock(sku) {
+      try {
+        const url = `${Z_PRODUCT_API}/${sku}/**?t=${Date.now()}`;
+        const response = await fetch(url, { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const json = await response.json();
+        const lvl = json && json.stock ? json.stock.stockLevel : null;
+        return {
+          productCode: sku,
+          stockLevel: (lvl === null || lvl === undefined) ? "—" : lvl,
+          shippingETA: "—"
+        };
+      } catch (e) {
+        console.error("Z- product fetch failed:", sku, e);
+        return { productCode: sku, stockLevel: "—", shippingETA: "—" };
+      }
+    }
+
     async function fetchStockData(skus, bustCache = true) {
       if (!skus.length) return [];
       const results = [];
-      const cacheBuster = bustCache ? `&_=${Date.now()}` : "";
+      const cacheBuster = bustCache ? `&t=${Date.now()}` : "";
 
-      for (let i = 0; i < skus.length; i += MAX_SKUS_PER_CALL) {
-        const batch = skus.slice(i, i + MAX_SKUS_PER_CALL);
+      // Z- SKUs are invisible to getSimpleProductsInfo — route them to the detail endpoint.
+      const zSkus = skus.filter(s => s.toUpperCase().startsWith("Z-"));
+      const normalSkus = skus.filter(s => !s.toUpperCase().startsWith("Z-"));
+      if (zSkus.length) {
+        const zResults = await Promise.all(zSkus.map(fetchZProductStock));
+        results.push(...zResults);
+      }
+
+      for (let i = 0; i < normalSkus.length; i += MAX_SKUS_PER_CALL) {
+        const batch = normalSkus.slice(i, i + MAX_SKUS_PER_CALL);
         const params = batch.map(sku => `productCodes=${sku}`).join("&");
         const url = `${API_BASE}?${params}${cacheBuster}`;
 
@@ -560,14 +591,27 @@
       resultEl.innerHTML = `<div class="text-sm text-gray-400">Querying Samsung API for ${sku}...</div>`;
 
       try {
-        const url = `${API_BASE}?productCodes=${encodeURIComponent(sku)}&_=${Date.now()}`;
+        let item;
+        if (sku.startsWith("Z-")) {
+          // Z- SKUs: not indexed by getSimpleProductsInfo — use the product detail endpoint
+          const z = await fetchZProductStock(sku);
+          item = {
+            productCode: sku,
+            stockLevel: z.stockLevel === "—" ? null : z.stockLevel,
+            shippingETA: null,
+            backOrderMessage: null,
+            resultCode: "0000"
+          };
+        } else {
+        const url = `${API_BASE}?productCodes=${encodeURIComponent(sku)}&t=${Date.now()}`;
         const response = await fetch(url, {
           cache: "no-store",
           headers: { "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache" }
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const json = await response.json();
-        const item = (json.productDatas || []).find(d => d.productCode === sku) || (json.productDatas || [])[0];
+        item = (json.productDatas || []).find(d => d.productCode === sku) || (json.productDatas || [])[0];
+        }
 
         if (!item || (item.resultCode && item.resultCode !== "0000")) {
           const msg = item && item.resultMessage ? item.resultMessage : `${sku} not found in Samsung HK shop.`;
@@ -827,7 +871,7 @@
 
       try {
         // Bust cache on initial load too (helps after hard refresh)
-        const res = await fetch(`${JSON_URL}?v=${Date.now()}`, { cache: "no-store" });
+        const res = await fetch(`${JSON_URL}?t=${Date.now()}`, { cache: "no-store" });
         if (!res.ok) throw new Error("Failed to load products.json");
         const products = await res.json();
         cachedProducts = products;
